@@ -1,0 +1,7 @@
+streamlit
+numpy
+scipy
+pandas
+scikit-learn
+matplotlib
+tabulate
