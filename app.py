@@ -3,9 +3,10 @@ Dashboard Streamlit - Proyek 23
 Seleksi Fitur Audio untuk Klasifikasi Perintah Embedded
 Mata Kuliah Matematika 3 - D4 Teknik Elektronika
 
-Alur: pilih/unggah audio -> validasi format & sampling -> preprocessing/segmentasi
+Alur: pilih/unggah audio WAV -> validasi format & sampling -> preprocessing/segmentasi
       -> ekstraksi fitur (MFCC, ZCR, RMS, centroid, DWT Haar) -> seleksi fitur
-      -> latih/uji SVM -> prediksi -> visualisasi & ekspor laporan
+      -> latih/uji SVM -> prediksi (atau "Tidak terdeteksi" bila di luar kelas)
+      -> visualisasi & ekspor laporan
 
 Jalankan:  streamlit run app.py
 Dataset  : Speech Commands (Warden, 2018, arXiv:1804.03209)
@@ -14,6 +15,7 @@ import datetime
 import io
 import os
 import pickle
+import re
 import tempfile
 import time
 import zipfile
@@ -47,6 +49,8 @@ NFFT = 512
 N_MELS = 26
 N_MFCC = 13
 DWT_LEVELS = 5
+UNKNOWN_LABEL = "Tidak terdeteksi"
+MIN_PER_CLASS = 4   # minimal file WAV per kelas untuk unggahan manual
 DEFAULT_CLASSES = ["yes", "no", "up", "down", "left", "right", "on", "off", "stop", "go"]
 DWT_NAMES = [f"dwt_d{i + 1}" for i in range(DWT_LEVELS)] + [f"dwt_a{DWT_LEVELS}"]
 FEAT_NAMES = (
@@ -301,6 +305,44 @@ def build_from_folder(root, classes, n_train, n_test, seed):
             "sumber": f"Speech Commands ({os.path.basename(root.rstrip(os.sep)) or root})"}
 
 
+def label_from_filename(name):
+    """Label dari awalan huruf nama file: 'yes_01.wav' -> 'yes', 'Left-3.wav' -> 'left'."""
+    base = os.path.splitext(os.path.basename(name))[0].lower()
+    m = re.match(r"[a-z]+", base)
+    return m.group(0) if m else "tanpa_label"
+
+
+def build_from_blobs(items, seed):
+    """Bangun dataset dari file WAV unggahan. items = [(label, bytes)]; 80% latih, 20% uji per kelas."""
+    rng = np.random.default_rng(seed)
+    groups = {}
+    for lab, b in items:
+        groups.setdefault(lab, []).append(b)
+    X, y, split, raw = [], [], [], []
+    bad = 0
+    for lab in sorted(groups):
+        feats = []
+        for b in groups[lab]:
+            try:
+                x, sr, _ = read_wav(io.BytesIO(b))
+                xx = preprocess(x, sr)
+                feats.append((analyze(xx)[0], xx.astype(np.float32)))
+            except Exception:
+                bad += 1
+        n_te = max(1, int(round(0.2 * len(feats)))) if len(feats) >= 3 else 0
+        for rank, i in enumerate(rng.permutation(len(feats))):
+            part = "test" if rank < n_te else "train"
+            X.append(feats[i][0])
+            y.append(lab)
+            split.append(part)
+            if part == "test":
+                raw.append(feats[i][1])
+    ds = {"X": np.array(X), "y": np.array(y), "split": np.array(split),
+          "raw_test": np.array(raw), "official_split": False,
+          "sumber": "WAV unggahan pengguna"}
+    return ds, bad
+
+
 def build_synthetic(n_per_class, seed):
     rng = np.random.default_rng(seed)
     base = {"demo_a": (300, 900), "demo_b": (500, 1500), "demo_c": (800, 2200), "demo_d": (400, 2800)}
@@ -415,6 +457,19 @@ def sweep_k(Xtr, ytr, Xte, yte, order, ks, kernel, C, gamma):
     return pd.DataFrame(rows)
 
 
+def fit_novelty(pipe, Xsel, y):
+    """Pusat tiap kelas (ruang fitur terstandardisasi) dan batas jarak (persentil 95 data latih)."""
+    Z = pipe[0].transform(Xsel)
+    cents, thr = {}, {}
+    for c in np.unique(y):
+        zc = Z[y == c]
+        mu = zc.mean(0)
+        d = np.linalg.norm(zc - mu, axis=1)
+        cents[c] = mu
+        thr[c] = float(np.percentile(d, 95))
+    return cents, thr
+
+
 def run_training(ds, cfg):
     tr = ds["split"] == "train"
     te = ~tr
@@ -432,6 +487,7 @@ def run_training(ds, cfg):
     classes = sorted(np.unique(ds["y"]))
     cm = confusion_matrix(yte, pred, labels=classes)
     rep = pd.DataFrame(classification_report(yte, pred, labels=classes, output_dict=True, zero_division=0)).T
+    cents, dthr = fit_novelty(pipe, Xtr[:, idx], ytr)
     t0 = time.perf_counter()
     for _ in range(50):
         pipe.predict(Xte[:1, idx])
@@ -440,9 +496,62 @@ def run_training(ds, cfg):
         "pipe": pipe, "idx": idx, "order": order, "scores": scores, "sweep": sw,
         "k_min": k_min, "k_final": k_final, "acc": float((pred == yte).mean()),
         "cm": cm, "classes": classes, "report": rep, "cfg": cfg,
+        "cents": cents, "dist_thr": dthr,
         "n_sv": int(pipe[-1].n_support_.sum()), "size_kb": len(pickle.dumps(pipe)) / 1024,
         "ms": ms, "n_train": int(tr.sum()), "n_test": int(te.sum()),
     }
+
+
+def decide(r, vec, conf_thr, dist_factor, puncak):
+    """Prediksi satu vektor fitur dengan penolakan.
+
+    Hasil dilabeli 'Tidak terdeteksi' bila sinyal senyap, keyakinan model rendah,
+    atau fitur terlalu jauh dari pusat kelas tebakan (kemungkinan di luar kelas)."""
+    xs = vec[r["idx"]][None, :]
+    proba = r["pipe"].predict_proba(xs)[0]
+    classes = list(r["pipe"].classes_)
+    j = int(np.argmax(proba))
+    pred = classes[j]
+    z = r["pipe"][0].transform(xs)[0]
+    dist = float(np.linalg.norm(z - r["cents"][pred]))
+    lim = r["dist_thr"][pred] * dist_factor
+    reasons = []
+    if puncak < 1e-3:
+        reasons.append("sinyal hampir senyap")
+    if proba[j] < conf_thr:
+        reasons.append(f"keyakinan {proba[j] * 100:.1f}% di bawah ambang {conf_thr * 100:.0f}%")
+    if dist > lim:
+        reasons.append(f"pola suara terlalu jauh dari kelas '{pred}' (jarak {dist:.1f} > batas {lim:.1f})")
+    label = UNKNOWN_LABEL if reasons else pred
+    return label, pred, proba, classes, dist, lim, reasons
+
+
+def rejection_summary(ds, r, conf_thr, dist_factor, seed):
+    """Ukur penolakan: (a) berapa data uji sah yang ikut ditolak, (b) berapa sinyal asing
+    (white noise, nada murni, dengung) yang dilabeli 'Tidak terdeteksi'."""
+    tr = ds["split"] == "train"
+    Xte, yte = ds["X"][~tr][:, r["idx"]], ds["y"][~tr]
+    proba = r["pipe"].predict_proba(Xte)
+    Z = r["pipe"][0].transform(Xte)
+    classes = np.array(r["pipe"].classes_)
+    pred = classes[proba.argmax(1)]
+    dist = np.array([np.linalg.norm(Z[i] - r["cents"][pred[i]]) for i in range(len(pred))])
+    lim = np.array([r["dist_thr"][p] for p in pred]) * dist_factor
+    rej = (proba.max(1) < conf_thr) | (dist > lim)
+    acc_acc = float((pred[~rej] == yte[~rej]).mean()) if (~rej).any() else float("nan")
+
+    rng = np.random.default_rng(seed)
+    t = np.arange(SR) / SR
+    unk = [rng.standard_normal(SR) for _ in range(20)]
+    unk += [np.sin(2 * np.pi * f * t) for f in rng.uniform(200, 4000, 20)]
+    unk += [np.sin(2 * np.pi * 50 * t) + 0.05 * rng.standard_normal(SR) for _ in range(20)]
+    n_unk = 0
+    for s in unk:
+        v = analyze(preprocess(s, SR))[0]
+        if decide(r, v, conf_thr, dist_factor, 1.0)[0] == UNKNOWN_LABEL:
+            n_unk += 1
+    return {"conf_thr": conf_thr, "dist_factor": dist_factor, "rate_test": float(rej.mean()),
+            "acc_diterima": acc_acc, "unk_rate": n_unk / len(unk), "n_unk": len(unk)}
 
 
 def compare_methods(ds, cfg):
@@ -619,7 +728,7 @@ def fig_cm(cm, classes):
     return fig
 
 
-def build_report(ds, r, rob, cmp_m, cmp_p):
+def build_report(ds, r, rob, cmp_m, cmp_p, rej):
     c = r["cfg"]
     md = f"""# Laporan Proyek 23 - Seleksi Fitur Audio untuk Klasifikasi Perintah Embedded
 Matematika 3 - D4 Teknik Elektronika | Dibuat: {datetime.datetime.now():%Y-%m-%d %H:%M}
@@ -662,7 +771,15 @@ Matematika 3 - D4 Teknik Elektronika | Dibuat: {datetime.datetime.now():%Y-%m-%d
         md += f"\n## 5. Perbandingan metode seleksi fitur\n{cmp_m.round(3).to_markdown(index=False)}\n"
     if cmp_p is not None:
         md += f"\n## 6. Perbandingan parameter SVM\n{cmp_p.round(3).to_markdown(index=False)}\n"
-    md += f"\n## 7. Interpretasi\n{interpretasi(ds, r, rob)}\n"
+    if rej:
+        md += (f"\n## 7. Deteksi di luar kelas ('{UNKNOWN_LABEL}')\n"
+               f"- Audio dilabeli '{UNKNOWN_LABEL}' bila sinyal senyap, keyakinan model < {rej['conf_thr'] * 100:.0f}%, "
+               f"atau jarak fitur ke pusat kelas tebakan > {rej['dist_factor']:.1f} x batas persentil-95 data latih.\n"
+               f"- Data uji sah yang ikut ditolak: {rej['rate_test'] * 100:.1f}%\n"
+               f"- Akurasi pada data uji yang diterima: {rej['acc_diterima'] * 100:.1f}%\n"
+               f"- Sinyal asing (noise putih, nada murni, dengung; n={rej['n_unk']}) yang terdeteksi sebagai "
+               f"'{UNKNOWN_LABEL}': {rej['unk_rate'] * 100:.1f}%\n")
+    md += f"\n## 8. Interpretasi\n{interpretasi(ds, r, rob)}\n"
     md += ("\n## Catatan\nPrototipe indikatif, bukan sertifikasi alat. Label hanya dipakai untuk evaluasi; "
            "masukan utama adalah sinyal suara.\n")
     return md
@@ -675,12 +792,13 @@ st.caption("Matematika 3 - D4 Teknik Elektronika | Sampling/ADC, FFT, DWT, MFCC,
            "Hasil berupa prototipe indikatif, bukan sertifikasi alat.")
 
 ss = st.session_state
-for key, val in [("ds", None), ("run", None), ("history", []), ("rob", None), ("cmp_m", None), ("cmp_p", None)]:
+for key, val in [("ds", None), ("run", None), ("history", []), ("rob", None), ("cmp_m", None),
+                 ("cmp_p", None), ("rej", None), ("pool", []), ("pool_key", 0)]:
     ss.setdefault(key, val)
 
 
 def reset_results():
-    ss["run"] = ss["rob"] = ss["cmp_m"] = ss["cmp_p"] = None
+    ss["run"] = ss["rob"] = ss["cmp_m"] = ss["cmp_p"] = ss["rej"] = None
 
 
 with st.sidebar:
@@ -696,6 +814,12 @@ with st.sidebar:
     manual = st.checkbox("Tentukan jumlah fitur manual")
     k_manual = st.number_input("Jumlah fitur (k)", 1, len(FEAT_NAMES), 10) if manual else 0
     seed = st.number_input("Random seed", 0, 9999, 42)
+    st.subheader(f"Deteksi '{UNKNOWN_LABEL}'")
+    conf_thr = st.slider("Ambang keyakinan minimum", 0.0, 0.95, 0.40, 0.05,
+                         help="Prediksi dengan keyakinan di bawah ambang ini dilabeli tidak terdeteksi.")
+    dist_factor = st.slider("Kelonggaran jarak ke pusat kelas (x)", 1.0, 3.0, 1.5, 0.1,
+                            help="Makin kecil, makin ketat: audio yang pola suaranya jauh dari kelas "
+                                 "tebakan lebih mudah ditolak.")
 
 cfg = {"method": method, "redund": redund, "thr": thr, "kernel": kernel, "C": C, "gamma": gamma,
        "tol": tol, "k_manual": int(k_manual), "seed": int(seed)}
@@ -711,29 +835,31 @@ if ss["ds"] is None and not ss.get("auto_tried"):
                 ss["ds"] = build_from_folder(sroot, tuple(sc), 150, 40, int(seed))
 
 tabs = st.tabs(["Panduan", "1. Data", "2. Sampling & ADC", "3. Fitur & model", "4. Eksperimen",
-                "5. Analisis & prediksi", "6. Rumus", "7. Laporan"])
-t_guide, t_data, t_adc, t_model, t_exp, t_pred, t_math, t_rep = tabs
+                "5. Analisis & prediksi", "6. Laporan"])
+t_guide, t_data, t_adc, t_model, t_exp, t_pred, t_rep = tabs
 
 # ---------------------------- PANDUAN ----------------------------------------
 with t_guide:
     st.subheader("Alur kerja")
     st.markdown(
-        "Pilih/unggah audio -> validasi format & sampling -> preprocessing/segmentasi -> ekstraksi fitur "
-        "-> seleksi fitur -> latih/uji SVM -> prediksi -> visualisasi & ekspor laporan.")
+        "Pilih/unggah audio WAV -> validasi format & sampling -> preprocessing/segmentasi -> ekstraksi fitur "
+        "-> seleksi fitur -> latih/uji SVM -> prediksi (atau 'Tidak terdeteksi') -> visualisasi & ekspor laporan.")
     st.markdown("**Urutan demo yang disarankan:** tab 1 (data) -> tab 3 (latih) -> tab 4 (eksperimen) -> "
-                "tab 5 (unggah/rekam WAV) -> tab 7 (unduh laporan).")
+                "tab 5 (unggah/rekam WAV) -> tab 6 (unduh laporan).")
     st.subheader("Letak tiap aspek penilaian")
     st.dataframe(pd.DataFrame([
         ("Relevansi elektronika (15%)", "Tab 2 (sampling, aliasing, kuantisasi, SNR), tab 3 (estimasi memori/komputasi Edge AI), tab 4 (ketahanan terhadap bit ADC dan noise)"),
-        ("Ketepatan matematika & metode (25%)", "Tab 6 (rumus), implementasi manual FFT/mel/DCT/DWT, seleksi fitur eta^2, SVM"),
-        ("Data, validasi & eksperimen (20%)", "Tab 1 (Speech Commands, split resmi, rekaman sendiri), tab 3 (validasi silang, perbandingan metode & parameter), tab 4"),
-        ("Dashboard & fungsionalitas (20%)", "Unggah/rekam WAV, validasi, grafik, prediksi, confusion matrix, histori, unduh laporan"),
-        ("Interpretasi & dokumentasi (15%)", "Tab 7 (laporan dengan interpretasi otomatis), tab 6"),
+        ("Ketepatan matematika & metode (25%)", "Implementasi manual FFT/mel/DCT/DWT, seleksi fitur eta^2, SVM"),
+        ("Data, validasi & eksperimen (20%)", "Tab 1 (Speech Commands, split resmi, unggah WAV, rekaman sendiri), tab 3 (validasi silang, perbandingan metode & parameter, uji deteksi tidak terdeteksi), tab 4"),
+        ("Dashboard & fungsionalitas (20%)", "Unggah/rekam WAV, validasi, grafik, prediksi atau 'Tidak terdeteksi', confusion matrix, histori, unduh laporan"),
+        ("Interpretasi & dokumentasi (15%)", "Tab 6 (laporan dengan interpretasi otomatis)"),
         ("Demo/presentasi (5%)", "Ikuti urutan demo di atas"),
     ], columns=["Aspek", "Di mana"]), hide_index=True)
     st.subheader("Catatan metodologis")
     st.markdown(
         "- Masukan utama hanya suara; label dipakai untuk evaluasi.\n"
+        f"- Audio yang bukan salah satu kelas latih (mis. kata lain, noise, musik, senyap) akan diberi keterangan "
+        f"**{UNKNOWN_LABEL}**. Ambangnya bisa diatur di sidebar.\n"
         "- Pastikan kelas yang dipakai tersedia di dataset; tambah rekaman sendiri bila perlu.\n"
         "- Hasil adalah prototipe indikatif, bukan sertifikasi alat.\n"
         "- Dataset: Speech Commands (Warden, 2018, arXiv:1804.03209). Cek lisensi dan split train/test di "
@@ -744,7 +870,7 @@ with t_data:
     st.subheader("Sumber data")
     sroot = sample_root()
     options = (["Sampel bawaan (data_sampel)"] if sroot else []) + [
-        "Folder lokal Speech Commands", "Unggah ZIP (folder per kelas)", "Demo sintetis (tanpa dataset)"]
+        "Folder lokal Speech Commands", "Unggah file WAV", "Demo sintetis (tanpa dataset)"]
     src = st.radio("Sumber", options, horizontal=True)
     c1, c2 = st.columns(2)
     n_train = c1.number_input("Maks. data latih per kelas", 20, 3000, 150, 10)
@@ -755,16 +881,41 @@ with t_data:
         root = sroot
     elif src.startswith("Folder"):
         root = st.text_input("Path folder (berisi subfolder per kelas)", "")
-    elif src.startswith("Unggah"):
-        z = st.file_uploader("ZIP berisi folder per kelas berisi .wav", type="zip")
-        if z is not None:
-            if ss.get("zip_name") != z.name:
-                tmp = tempfile.mkdtemp()
-                with zipfile.ZipFile(io.BytesIO(z.getvalue())) as zf:
-                    zf.extractall(tmp)
-                ss["zip_root"] = normalize_root(tmp)
-                ss["zip_name"] = z.name
-            root = ss.get("zip_root")
+
+    if src.startswith("Unggah"):
+        st.markdown(f"Unggah file WAV langsung (tanpa ZIP). Beri label per kelas lalu tambahkan ke daftar. "
+                    f"Butuh minimal 2 kelas dan {MIN_PER_CLASS} file per kelas.")
+        mode = st.radio("Cara memberi label",
+                        ["Satu label untuk semua file yang diunggah",
+                         "Dari awalan nama file (mis. yes_01.wav -> yes)"])
+        by_one = mode.startswith("Satu")
+        manual_lab = st.text_input("Label kelas", key="pool_label") if by_one else ""
+        files = st.file_uploader("File WAV", type="wav", accept_multiple_files=True,
+                                 key=f"pool_up_{ss['pool_key']}")
+        can_add = bool(files) and (not by_one or bool(manual_lab.strip()))
+        if st.button("Tambahkan ke daftar", disabled=not can_add):
+            for f in files:
+                lab = manual_lab.strip() if by_one else label_from_filename(f.name)
+                ss["pool"].append((lab, f.getvalue(), f.name))
+            ss["pool_key"] += 1
+            st.rerun()
+        if ss["pool"]:
+            cnt = pd.Series([p[0] for p in ss["pool"]]).value_counts().sort_index()
+            st.dataframe(cnt.rename("jumlah file").to_frame())
+            few = [c for c, n in cnt.items() if n < MIN_PER_CLASS]
+            if few:
+                st.warning(f"Kelas dengan file kurang dari {MIN_PER_CLASS}: {', '.join(few)}.")
+            b1, b2 = st.columns(2)
+            if b1.button("Bangun dataset dari WAV", type="primary", disabled=len(cnt) < 2 or bool(few)):
+                with st.spinner("Membaca audio dan mengekstraksi fitur..."):
+                    ds_new, bad = build_from_blobs([(l, b) for l, b, _ in ss["pool"]], int(seed))
+                ss["ds"] = ds_new
+                reset_results()
+                if bad:
+                    st.warning(f"{bad} file gagal dibaca dan dilewati.")
+            if b2.button("Kosongkan daftar"):
+                ss["pool"] = []
+                st.rerun()
 
     if root and os.path.isdir(root):
         avail = list_classes(root)
@@ -810,8 +961,8 @@ with t_data:
 # ---------------------------- 2. SAMPLING & ADC ------------------------------
 with t_adc:
     st.subheader("Sampling, aliasing, dan kuantisasi ADC")
-    st.markdown("Sinyal analog diambil contohnya setiap $T_s = 1/f_s$ detik, lalu amplitudonya dibulatkan ke "
-                "$2^N$ tingkat. Geser parameter di bawah untuk melihat akibatnya.")
+    st.markdown("Sinyal analog diambil contohnya secara berkala sesuai frekuensi sampling, lalu amplitudonya "
+                "dibulatkan ke sejumlah tingkat sesuai resolusi ADC. Geser parameter di bawah untuk melihat akibatnya.")
     a1, a2, a3 = st.columns(3)
     f0 = a1.slider("Frekuensi sinyal f0 (Hz)", 100, 8000, 1000, 50)
     fs = a2.slider("Frekuensi sampling fs (Hz)", 1000, 16000, 8000, 500)
@@ -838,10 +989,10 @@ with t_adc:
     f_alias = abs(f0 - fs * round(f0 / fs))
     f_meas = np.fft.rfftfreq(len(sig), 1 / fs)[int(np.argmax(np.abs(np.fft.rfft(sig))))]
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Batas Nyquist fs/2", f"{fs / 2:.0f} Hz")
+    m1.metric("Batas Nyquist (fs/2)", f"{fs / 2:.0f} Hz")
     m2.metric("Frekuensi terukur", f"{f_meas:.0f} Hz")
     m3.metric("SNR kuantisasi terukur", f"{snr_meas:.1f} dB")
-    m4.metric("SNR teori 6.02N + 1.76", f"{6.02 * nb + 1.76:.1f} dB")
+    m4.metric("SNR kuantisasi teoretis", f"{6.02 * nb + 1.76:.1f} dB")
     if f0 > fs / 2:
         st.error(f"Aliasing: f0 = {f0} Hz melebihi fs/2 = {fs / 2:.0f} Hz, sehingga terbaca sebagai "
                  f"{f_alias:.0f} Hz. Untuk suara ucapan (energi sampai sekitar 8 kHz) dipakai fs = 16 kHz "
@@ -862,7 +1013,7 @@ with t_model:
         if st.button("Latih & evaluasi", type="primary"):
             with st.spinner("Menghitung peringkat fitur, sweep jumlah fitur, melatih SVM..."):
                 ss["run"] = run_training(ds, dict(cfg))
-                ss["rob"] = ss["cmp_m"] = ss["cmp_p"] = None
+                ss["rob"] = ss["cmp_m"] = ss["cmp_p"] = ss["rej"] = None
         r = ss["run"]
         if r is not None:
             m1, m2, m3, m4 = st.columns(4)
@@ -901,6 +1052,18 @@ with t_model:
             with d:
                 st.markdown("**Laporan per kelas**")
                 st.dataframe(r["report"].round(3))
+
+            st.subheader(f"Uji deteksi '{UNKNOWN_LABEL}'")
+            ss["rej"] = rejection_summary(ds, r, conf_thr, dist_factor, int(seed))
+            rj = ss["rej"]
+            e1, e2, e3 = st.columns(3)
+            e1.metric("Data uji sah yang ikut ditolak", f"{rj['rate_test'] * 100:.1f}%")
+            e2.metric("Akurasi pada data yang diterima",
+                      "-" if np.isnan(rj["acc_diterima"]) else f"{rj['acc_diterima'] * 100:.1f}%")
+            e3.metric(f"Sinyal asing terdeteksi '{UNKNOWN_LABEL}'", f"{rj['unk_rate'] * 100:.1f}%")
+            st.caption(f"Sinyal asing = {rj['n_unk']} sinyal buatan (white noise, nada murni, dengung 50 Hz) yang bukan "
+                       "ucapan. Atur ambang di sidebar: ambang lebih ketat menolak lebih banyak sinyal asing, "
+                       "tetapi ucapan sah ikut lebih sering ditolak.")
 
             st.subheader("Estimasi kebutuhan di perangkat embedded")
             st.dataframe(edge_estimate(r), hide_index=True)
@@ -1007,13 +1170,20 @@ with t_pred:
             st.info("Latih model di tab 3 untuk mendapatkan prediksi.")
         else:
             t0 = time.perf_counter()
-            proba = r["pipe"].predict_proba(vec[r["idx"]][None, :])[0]
+            label, pred, proba, classes, dist, lim, reasons = decide(
+                r, vec, conf_thr, dist_factor, info["puncak"])
             ms = (time.perf_counter() - t0) * 1000
-            classes = list(r["pipe"].classes_)
-            pred = classes[int(np.argmax(proba))]
-            st.success(f"Prediksi: **{pred}** (keyakinan {proba.max() * 100:.1f}%)")
+            if label == UNKNOWN_LABEL:
+                st.warning(f"**{UNKNOWN_LABEL}**: audio ini tidak dikenali sebagai salah satu perintah "
+                           f"({', '.join(classes)}).")
+                st.caption("Alasan: " + "; ".join(reasons) +
+                           f". Tebakan terdekat: {pred} ({proba.max() * 100:.1f}%).")
+            else:
+                st.success(f"Prediksi: **{label}** (keyakinan {proba.max() * 100:.1f}%)")
             fig, ax = plt.subplots(figsize=(6, 2.6))
             ax.bar(classes, proba)
+            ax.axhline(conf_thr, color="gray", ls=":", label="ambang keyakinan")
+            ax.legend(fontsize=8)
             ax.set(ylabel="Probabilitas", title="Probabilitas per kelas")
             plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
             fig.tight_layout()
@@ -1023,43 +1193,12 @@ with t_pred:
                     "waktu": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "file": fname,
                     "sr_asli": info["sr_asli"], "durasi_s": round(info["durasi_s"], 2),
                     "sim_bit": bits_sim, "sim_snr_db": snr_sim,
-                    "prediksi": pred, "keyakinan": round(float(proba.max()), 3),
+                    "prediksi": label, "tebakan_terdekat": pred,
+                    "keyakinan": round(float(proba.max()), 3),
                     "k_fitur": r["k_final"], "inferensi_ms": round(ms, 2)})
                 st.toast("Tersimpan")
 
-# ---------------------------- 6. RUMUS ---------------------------------------
-with t_math:
-    st.subheader("Dasar matematika yang dipakai")
-    st.markdown("**1. Sampling dan kuantisasi (ADC)**")
-    st.latex(r"x[n] = x_a(nT_s),\quad T_s = \frac{1}{f_s},\quad f_s \ge 2 f_{max}\ \text{(Nyquist)}")
-    st.latex(r"\mathrm{SNR}_q \approx 6{,}02\,N + 1{,}76\ \text{dB}")
-    st.markdown("**2. Pre-emphasis, framing, dan jendela Hamming**")
-    st.latex(r"y[n] = x[n] - 0{,}97\,x[n-1],\qquad w[n] = 0{,}54 - 0{,}46\cos\frac{2\pi n}{M-1}")
-    st.markdown("**3. DFT/FFT dan spektrum daya**")
-    st.latex(r"X[k] = \sum_{n=0}^{N-1} x[n]\,e^{-j2\pi kn/N},\qquad P[k] = \frac{|X[k]|^2}{N}")
-    st.markdown("**4. Filterbank mel, log, dan DCT (MFCC)**")
-    st.latex(r"m = 2595\log_{10}\!\left(1 + \frac{f}{700}\right)")
-    st.latex(r"E_j = \log\sum_k H_j[k]\,P[k],\qquad c_i = \sum_{j=1}^{J} E_j \cos\!\left[\frac{\pi i}{J}\left(j - \tfrac{1}{2}\right)\right]")
-    st.markdown("**5. Fitur lain**")
-    st.latex(r"\mathrm{ZCR} = \frac{1}{2(M-1)}\sum_{n}\left|\mathrm{sgn}\,x[n+1] - \mathrm{sgn}\,x[n]\right|,\quad "
-             r"\mathrm{RMS} = \sqrt{\frac{1}{M}\sum_n x[n]^2},\quad "
-             r"f_c = \frac{\sum_k f_k P[k]}{\sum_k P[k]}")
-    st.markdown("**6. DWT Haar** (tiap level membagi pita frekuensi menjadi dua)")
-    st.latex(r"a[n] = \frac{x[2n] + x[2n+1]}{\sqrt{2}},\qquad d[n] = \frac{x[2n] - x[2n+1]}{\sqrt{2}}")
-    st.markdown("**7. Seleksi fitur: rasio korelasi**")
-    st.latex(r"\eta^2 = \frac{SS_B}{SS_T} = \frac{\sum_c n_c(\bar{x}_c - \bar{x})^2}{\sum_i (x_i - \bar{x})^2}")
-    st.markdown("Nilai $\\eta^2$ mendekati 1 berarti fitur sangat membedakan kelas. Fitur yang saling berkorelasi "
-                "tinggi ($|r|$ di atas ambang) dibuang agar tidak redundan.")
-    st.markdown("**8. Standardisasi dan SVM**")
-    st.latex(r"z = \frac{x - \mu}{\sigma},\qquad K(\mathbf{x},\mathbf{x}') = e^{-\gamma\|\mathbf{x}-\mathbf{x}'\|^2},\qquad "
-             r"f(\mathbf{x}) = \mathrm{sgn}\!\left(\sum_i \alpha_i y_i K(\mathbf{x}_i,\mathbf{x}) + b\right)")
-    st.markdown("Klasifikasi banyak kelas memakai skema one-vs-one. Parameter $C$ mengatur kompromi antara margin "
-                "lebar dan kesalahan latih.")
-    st.markdown("**9. Metrik evaluasi**")
-    st.latex(r"\mathrm{Akurasi} = \frac{TP+TN}{\text{total}},\quad P = \frac{TP}{TP+FP},\quad "
-             r"R = \frac{TP}{TP+FN},\quad F_1 = \frac{2PR}{P+R}")
-
-# ---------------------------- 7. LAPORAN -------------------------------------
+# ---------------------------- 6. LAPORAN -------------------------------------
 with t_rep:
     st.subheader("Histori pengujian")
     if ss["history"]:
@@ -1073,7 +1212,7 @@ with t_rep:
     if r is not None:
         st.subheader("Interpretasi hasil")
         st.markdown(interpretasi(ds, r, ss["rob"]))
-        md = build_report(ds, r, ss["rob"], ss["cmp_m"], ss["cmp_p"])
+        md = build_report(ds, r, ss["rob"], ss["cmp_m"], ss["cmp_p"], ss["rej"])
         st.download_button("Unduh laporan (Markdown)", md, "laporan_proyek23.md", "text/markdown")
         with st.expander("Pratinjau laporan"):
             st.markdown(md)
