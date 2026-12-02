@@ -1,7 +1,8 @@
 streamlit
 numpy
-scipy
 pandas
+scipy
 scikit-learn
 matplotlib
-tabulate
+librosa
+soundfile
