@@ -43,6 +43,7 @@ N_MFCC = 20
 TARGET_LENGTH = int(SAMPLE_RATE * DURATION)
 CLASSES = ["NO", "NON_COMMAND", "YES"]
 NEGATIVE_DIR = os.path.join("data", "negative")
+CUSTOM_DIR = os.path.join("data", "custom")
 
 SPEECH_COMMANDS_URL = (
     "https://storage.googleapis.com/download.tensorflow.org/data/"
@@ -115,8 +116,8 @@ def load_audio_bytes(audio_bytes):
 
 def preprocess_audio(audio, sr=SAMPLE_RATE):
     """
-    Validasi sinyal, konversi mono/resampling, trim keheningan,
-    pemilihan jendela aktif 1 detik dengan energi terbesar, dan normalisasi.
+    Validasi sinyal, konversi mono/resampling, hapus DC offset,
+    trim keheningan, pilih jendela aktif 1 detik, dan normalisasi amplitudo.
     """
     audio = np.asarray(audio, dtype=np.float32)
 
@@ -126,7 +127,11 @@ def preprocess_audio(audio, sr=SAMPLE_RATE):
     if sr != SAMPLE_RATE:
         audio = librosa.resample(audio, orig_sr=sr, target_sr=SAMPLE_RATE)
 
-    if len(audio) == 0 or np.max(np.abs(audio)) < 0.002:
+    if len(audio) == 0:
+        raise ValueError("Audio kosong.")
+
+    audio = audio - float(np.mean(audio))
+    if np.max(np.abs(audio)) < 0.002:
         raise ValueError("Audio terlalu hening atau kosong.")
 
     trimmed, _ = librosa.effects.trim(audio, top_db=25)
@@ -149,6 +154,7 @@ def preprocess_audio(audio, sr=SAMPLE_RATE):
     else:
         segment = trimmed
 
+    segment = segment - float(np.mean(segment))
     if np.max(np.abs(segment)) < 0.002:
         raise ValueError("Segmen aktif audio terlalu hening.")
 
@@ -157,22 +163,43 @@ def preprocess_audio(audio, sr=SAMPLE_RATE):
 
 
 def extract_features_from_segment(segment):
-    """Ekstraksi 80 fitur MFCC + Delta MFCC (mean & std) dari segmen 1 detik."""
-    mfcc = librosa.feature.mfcc(
-        y=segment,
+    """
+    Ekstraksi 80 fitur MFCC (c1..c20, tanpa c0 energi mentah) + Delta MFCC
+    yang dirata-rata khusus pada frame aktif agar tahan terhadap durasi & mic berbeda.
+    """
+    clean = segment - float(np.mean(segment))
+    clean = np.append(clean[0], clean[1:] - 0.97 * clean[:-1]).astype(np.float32)
+
+    mfcc_full = librosa.feature.mfcc(
+        y=clean,
         sr=SAMPLE_RATE,
-        n_mfcc=N_MFCC,
+        n_mfcc=N_MFCC + 1,
         n_fft=512,
         hop_length=160,
     )
+    mfcc = mfcc_full[1:, :]
     delta = librosa.feature.delta(mfcc)
+
+    frame_rms = librosa.feature.rms(y=segment, frame_length=512, hop_length=160)[0]
+    active_mask = frame_rms >= (0.15 * (float(np.max(frame_rms)) + 1e-8))
+
+    min_len = min(len(active_mask), mfcc.shape[1])
+    active_mask = active_mask[:min_len]
+    mfcc = mfcc[:, :min_len]
+    delta = delta[:, :min_len]
+
+    if int(np.sum(active_mask)) < 5:
+        active_mask = np.ones(min_len, dtype=bool)
+
+    mfcc_act = mfcc[:, active_mask]
+    delta_act = delta[:, active_mask]
 
     features = np.concatenate(
         [
-            np.mean(mfcc, axis=1),
-            np.std(mfcc, axis=1),
-            np.mean(delta, axis=1),
-            np.std(delta, axis=1),
+            np.mean(mfcc_act, axis=1),
+            np.std(mfcc_act, axis=1),
+            np.mean(delta_act, axis=1),
+            np.std(delta_act, axis=1),
         ]
     )
     return features.astype(np.float32), mfcc
@@ -252,7 +279,7 @@ def analyze_acoustic_gate(segment):
 
 
 # ==========================================
-# MEMUAT DATASET SPEECH COMMANDS & DATA NEGATIF
+# MEMUAT DATASET SPEECH COMMANDS & DATA TAMBAHAN
 # ==========================================
 
 
@@ -292,7 +319,7 @@ def load_speech_commands(limit=350):
                     target = "no"
                 else:
                     target = "negative"
-                    if neg_per_word.get(label_name, 0) >= 20:
+                    if neg_per_word.get(label_name, 0) >= 40:
                         continue
 
                 if counts[target] >= limit:
@@ -323,7 +350,7 @@ def load_speech_commands(limit=350):
     return samples
 
 
-def load_custom_negative(folder):
+def load_wav_folder(folder):
     samples = []
     if not os.path.exists(folder):
         return samples
@@ -342,6 +369,19 @@ def load_custom_negative(folder):
                 continue
 
     return samples
+
+
+def count_custom_files():
+    total = 0
+    for d in [NEGATIVE_DIR, CUSTOM_DIR]:
+        if os.path.exists(d):
+            total += sum(
+                1
+                for _, _, fs in os.walk(d)
+                for f in fs
+                if f.lower().endswith(".wav")
+            )
+    return total
 
 
 # ==========================================
@@ -414,7 +454,7 @@ def run_feature_sweep(
             idx = order[-k:]
             svm_tmp = SVC(
                 kernel="rbf",
-                C=10,
+                C=5,
                 gamma="scale",
                 class_weight="balanced",
                 random_state=42,
@@ -442,7 +482,7 @@ def run_feature_sweep(
 
 
 @st.cache_resource(show_spinner="Memuat Speech Commands & melatih model SVM...")
-def train_pipeline(limit_per_class=350, use_custom=True, custom_count_sig=0):
+def train_pipeline(limit_per_class=350, custom_count_sig=0):
     data = load_speech_commands(limit=limit_per_class)
 
     X = []
@@ -460,13 +500,20 @@ def train_pipeline(limit_per_class=350, use_custom=True, custom_count_sig=0):
         X.append(features)
         y.append("NON_COMMAND")
 
-    custom_counts = 0
-    if use_custom:
-        custom = load_custom_negative(NEGATIVE_DIR)
-        for features in custom:
+    custom_counts = {"YES": 0, "NO": 0, "NON_COMMAND": 0}
+
+    neg_legacy = load_wav_folder(NEGATIVE_DIR)
+    for features in neg_legacy:
+        X.append(features)
+        y.append("NON_COMMAND")
+    custom_counts["NON_COMMAND"] += len(neg_legacy)
+
+    for cls in CLASSES:
+        cls_samples = load_wav_folder(os.path.join(CUSTOM_DIR, cls))
+        for features in cls_samples:
             X.append(features)
-            y.append("NON_COMMAND")
-        custom_counts = len(custom)
+            y.append(cls)
+        custom_counts[cls] += len(cls_samples)
 
     X = np.array(X)
     y = np.array(y)
@@ -502,10 +549,10 @@ def train_pipeline(limit_per_class=350, use_custom=True, custom_count_sig=0):
         "k_min_optimal": k_min_optimal,
         "rankings": rankings,
         "dataset_counts": {
-            "YES": len(data["yes"]),
-            "NO": len(data["no"]),
-            "NON_COMMAND": len(data["negative"]) + custom_counts,
-            "CUSTOM_NEGATIVE": custom_counts,
+            "YES": len(data["yes"]) + custom_counts["YES"],
+            "NO": len(data["no"]) + custom_counts["NO"],
+            "NON_COMMAND": len(data["negative"]) + custom_counts["NON_COMMAND"],
+            "CUSTOM_TOTAL": sum(custom_counts.values()),
         },
     }
 
@@ -525,7 +572,7 @@ def build_active_model(pipeline_data, method_choice, k_selected, svm_kernel):
 
     model = SVC(
         kernel=svm_kernel,
-        C=10,
+        C=5,
         gamma="scale",
         probability=True,
         class_weight="balanced",
@@ -546,7 +593,7 @@ def build_active_model(pipeline_data, method_choice, k_selected, svm_kernel):
         for krn in ["rbf", "linear"]:
             clf = SVC(
                 kernel=krn,
-                C=10,
+                C=5,
                 gamma="scale",
                 class_weight="balanced",
                 random_state=42,
@@ -584,20 +631,11 @@ def build_active_model(pipeline_data, method_choice, k_selected, svm_kernel):
 
 st.sidebar.header("⚙️ Pengaturan Eksperimen")
 
-custom_files_now = (
-    sum(
-        1
-        for _, _, fs in os.walk(NEGATIVE_DIR)
-        for f in fs
-        if f.lower().endswith(".wav")
-    )
-    if os.path.exists(NEGATIVE_DIR)
-    else 0
-)
+custom_files_now = count_custom_files()
 
 try:
     pipeline_data = train_pipeline(
-        limit_per_class=350, use_custom=True, custom_count_sig=custom_files_now
+        limit_per_class=350, custom_count_sig=custom_files_now
     )
 except Exception as e:
     st.error(f"Gagal memuat dataset atau melatih model: {e}")
@@ -634,9 +672,9 @@ svm_kernel = st.sidebar.selectbox("Kernel SVM Aktif", ["rbf", "linear"], index=0
 confidence_threshold = (
     st.sidebar.slider(
         "Ambang Keyakinan Perintah Embedded (%)",
-        min_value=45,
+        min_value=40,
         max_value=90,
-        value=60,
+        value=55,
         step=5,
     )
     / 100.0
@@ -674,7 +712,7 @@ m4.metric(
 )
 m5.metric(
     "Data NON_COMMAND",
-    f"{pipeline_data['dataset_counts']['NON_COMMAND']} (Custom: {pipeline_data['dataset_counts']['CUSTOM_NEGATIVE']})",
+    f"{pipeline_data['dataset_counts']['NON_COMMAND']} (Custom: {pipeline_data['dataset_counts']['CUSTOM_TOTAL']})",
 )
 
 # ==========================================
@@ -738,7 +776,7 @@ with tab_uji:
             elif (
                 top_class in ["YES", "NO"]
                 and top_prob >= confidence_threshold
-                and prob_margin >= 0.15
+                and prob_margin >= 0.10
             ):
                 kategori_embedded = "EMBEDDED"
                 final_class = top_class
@@ -859,20 +897,27 @@ with tab_uji:
                     feat_df, use_container_width=True, hide_index=True, height=320
                 )
 
-            if kategori_embedded == "NON-EMBEDDED":
-                if st.button(
-                    "💾 Simpan Audio Ini sebagai Sampel Negatif (data/negative) & Latih Ulang"
-                ):
-                    os.makedirs(NEGATIVE_DIR, exist_ok=True)
-                    safe_name = f"{int(time.time())}_{os.path.basename(uploaded_file.name)}"
-                    save_path = os.path.join(NEGATIVE_DIR, safe_name)
-                    with open(save_path, "wb") as f:
-                        f.write(audio_bytes)
-                    st.success(
-                        f"Tersimpan ke {save_path}. Model sedang diperbarui..."
-                    )
-                    st.cache_resource.clear()
-                    st.rerun()
+            st.markdown("#### Kalibrasi Suara Mikrofon (Opsional)")
+            st.caption(
+                "Jika hasil klasifikasi rekaman mikrofon Anda perlu disesuaikan, simpan audio ini ke kelas sebenarnya lalu model otomatis dilatih ulang:"
+            )
+            cal1, cal2, cal3 = st.columns(3)
+            for col_btn, target_cls in [
+                (cal1, "YES"),
+                (cal2, "NO"),
+                (cal3, "NON_COMMAND"),
+            ]:
+                with col_btn:
+                    if st.button(f"➕ Simpan ke {target_cls} & Latih Ulang"):
+                        save_dir = os.path.join(CUSTOM_DIR, target_cls)
+                        os.makedirs(save_dir, exist_ok=True)
+                        safe_name = f"{int(time.time())}_{os.path.basename(uploaded_file.name)}"
+                        save_path = os.path.join(save_dir, safe_name)
+                        with open(save_path, "wb") as f:
+                            f.write(audio_bytes)
+                        st.success(f"Disimpan ke {save_path}. Memperbarui model...")
+                        st.cache_resource.clear()
+                        st.rerun()
 
             if "history" not in st.session_state:
                 st.session_state.history = []
