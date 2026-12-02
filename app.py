@@ -1,5 +1,6 @@
 import os
 import io
+import csv
 import time
 import hashlib
 import tarfile
@@ -48,6 +49,12 @@ CUSTOM_DIR = os.path.join("data", "custom")
 SPEECH_COMMANDS_URL = (
     "https://storage.googleapis.com/download.tensorflow.org/data/"
     "speech_commands_test_set_v0.02.tar.gz"
+)
+ESC50_META_URL = (
+    "https://raw.githubusercontent.com/karolpiczak/ESC-50/master/meta/esc50.csv"
+)
+ESC50_AUDIO_BASE = (
+    "https://raw.githubusercontent.com/karolpiczak/ESC-50/master/audio/"
 )
 
 
@@ -213,11 +220,15 @@ def extract_features(audio, sr=SAMPLE_RATE):
 
 def analyze_acoustic_gate(segment):
     """
-    Menganalisis karakteristik akustik untuk membedakan ucapan manusia (YES/NO)
-    dari suara non-ucapan seperti tepuk tangan (impulsif) atau batuk (turbulen aperiodik).
+    Menganalisis karakteristik akustik pada bagian aktif sinyal untuk mendeteksi
+    suara impulsif singkat (tepuk tangan) dan letupan non-ucapan (batuk/noise).
     """
-    rms_total = float(np.sqrt(np.mean(segment ** 2)) + 1e-8)
-    crest_factor = float(np.max(np.abs(segment)) / rms_total)
+    active_samples = segment[np.abs(segment) >= 0.03]
+    if len(active_samples) < 400:
+        active_samples = segment
+
+    rms_active = float(np.sqrt(np.mean(active_samples ** 2)) + 1e-8)
+    crest_factor = float(np.max(np.abs(segment)) / rms_active)
 
     frame_rms = librosa.feature.rms(y=segment, frame_length=400, hop_length=160)[0]
     max_frame_rms = float(np.max(frame_rms) + 1e-8)
@@ -253,10 +264,8 @@ def analyze_acoustic_gate(segment):
 
     voiced_score = float(np.percentile(frame_corrs, 75)) if frame_corrs else 0.0
 
-    is_impulse = active_ratio < 0.10 and crest_factor > 9.0
-    is_non_speech = voiced_score < 0.35 and (
-        mean_flatness > 0.04 or crest_factor > 7.5
-    )
+    is_impulse = active_ratio < 0.08 and crest_factor > 6.5
+    is_non_speech = voiced_score < 0.30 and mean_flatness > 0.04
 
     reason = "Pola ucapan terdeteksi"
     if is_impulse:
@@ -279,16 +288,12 @@ def analyze_acoustic_gate(segment):
 
 
 # ==========================================
-# MEMUAT DATASET SPEECH COMMANDS & DATA TAMBAHAN
+# MEMUAT DATASET SPEECH COMMANDS, ESC-50 & CUSTOM
 # ==========================================
 
 
 @st.cache_data(show_spinner=False)
 def load_speech_commands(limit=350):
-    """
-    Mengunduh dan mengekstrak langsung arsip resmi Google Speech Commands v0.02
-    secara streaming (ringan untuk Streamlit Cloud, tanpa TensorFlow).
-    """
     samples = {"yes": [], "no": [], "negative": []}
     counts = {"yes": 0, "no": 0, "negative": 0}
     neg_per_word = {}
@@ -348,6 +353,54 @@ def load_speech_commands(limit=350):
                     break
 
     return samples
+
+
+@st.cache_data(show_spinner=False)
+def load_esc50_non_speech(max_per_cat=15):
+    """
+    Memuat sampel nyata batuk (coughing) dan tepuk tangan (clapping) dari fold 2-5 ESC-50
+    sebagai penguat kelas NON_COMMAND (fold 1 tetap bersih untuk pengujian).
+    """
+    features_list = []
+    counts = {"coughing": 0, "clapping": 0}
+
+    try:
+        req = urllib.request.Request(
+            ESC50_META_URL, headers={"User-Agent": "Mozilla/5.0"}
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            csv_text = resp.read().decode("utf-8")
+
+        reader = csv.DictReader(io.StringIO(csv_text))
+        for row in reader:
+            cat = row.get("category", "").strip()
+            fold = str(row.get("fold", "")).strip()
+            if cat not in counts or fold == "1":
+                continue
+            if counts[cat] >= max_per_cat:
+                if all(v >= max_per_cat for v in counts.values()):
+                    break
+                continue
+
+            fn = row.get("filename", "").strip()
+            if not fn:
+                continue
+
+            try:
+                wav_req = urllib.request.Request(
+                    ESC50_AUDIO_BASE + fn, headers={"User-Agent": "Mozilla/5.0"}
+                )
+                with urllib.request.urlopen(wav_req, timeout=20) as wresp:
+                    audio, sr = load_audio_bytes(wresp.read())
+                features = extract_features(audio, sr)
+                features_list.append(features)
+                counts[cat] += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    return features_list
 
 
 def load_wav_folder(folder):
@@ -482,7 +535,7 @@ def run_feature_sweep(
 
 
 @st.cache_resource(show_spinner="Memuat Speech Commands & melatih model SVM...")
-def train_pipeline(limit_per_class=350, custom_count_sig=0):
+def train_pipeline(limit_per_class=350, use_esc50_neg=True, custom_count_sig=0):
     data = load_speech_commands(limit=limit_per_class)
 
     X = []
@@ -499,6 +552,14 @@ def train_pipeline(limit_per_class=350, custom_count_sig=0):
     for features in data["negative"]:
         X.append(features)
         y.append("NON_COMMAND")
+
+    esc50_count = 0
+    if use_esc50_neg:
+        esc50_feats = load_esc50_non_speech(max_per_cat=15)
+        for features in esc50_feats:
+            X.append(features)
+            y.append("NON_COMMAND")
+        esc50_count = len(esc50_feats)
 
     custom_counts = {"YES": 0, "NO": 0, "NON_COMMAND": 0}
 
@@ -551,7 +612,8 @@ def train_pipeline(limit_per_class=350, custom_count_sig=0):
         "dataset_counts": {
             "YES": len(data["yes"]) + custom_counts["YES"],
             "NO": len(data["no"]) + custom_counts["NO"],
-            "NON_COMMAND": len(data["negative"]) + custom_counts["NON_COMMAND"],
+            "NON_COMMAND": len(data["negative"]) + esc50_count + custom_counts["NON_COMMAND"],
+            "ESC50_NEG": esc50_count,
             "CUSTOM_TOTAL": sum(custom_counts.values()),
         },
     }
@@ -631,11 +693,19 @@ def build_active_model(pipeline_data, method_choice, k_selected, svm_kernel):
 
 st.sidebar.header("⚙️ Pengaturan Eksperimen")
 
+use_esc50_neg = st.sidebar.checkbox(
+    "Latih NON_COMMAND dengan Batuk & Tepuk Tangan (ESC-50)",
+    value=True,
+    help="Menambahkan sampel batuk & tepuk tangan dari ESC-50 (fold 2–5) ke kelas NON_COMMAND agar model SVM langsung mengenalinya.",
+)
+
 custom_files_now = count_custom_files()
 
 try:
     pipeline_data = train_pipeline(
-        limit_per_class=350, custom_count_sig=custom_files_now
+        limit_per_class=350,
+        use_esc50_neg=use_esc50_neg,
+        custom_count_sig=custom_files_now,
     )
 except Exception as e:
     st.error(f"Gagal memuat dataset atau melatih model: {e}")
@@ -681,9 +751,9 @@ confidence_threshold = (
 )
 
 use_speech_gate = st.sidebar.checkbox(
-    "Aktifkan Filter Non-Ucapan (Batuk / Tepuk Tangan)",
+    "Aktifkan Filter Non-Ucapan (Impuls / Noise)",
     value=True,
-    help="Mendeteksi suara impulsif (tepuk tangan) dan turbulen aperiodik (batuk) agar otomatis berstatus NON-EMBEDDED.",
+    help="Mendeteksi suara impulsif singkat (tepuk tangan) dan noise aperiodik agar otomatis berstatus NON-EMBEDDED.",
 )
 
 active_model = build_active_model(
@@ -712,7 +782,7 @@ m4.metric(
 )
 m5.metric(
     "Data NON_COMMAND",
-    f"{pipeline_data['dataset_counts']['NON_COMMAND']} (Custom: {pipeline_data['dataset_counts']['CUSTOM_TOTAL']})",
+    f"{pipeline_data['dataset_counts']['NON_COMMAND']} (ESC50: {pipeline_data['dataset_counts']['ESC50_NEG']}, Custom: {pipeline_data['dataset_counts']['CUSTOM_TOTAL']})",
 )
 
 # ==========================================
@@ -729,18 +799,41 @@ tab_uji, tab_seleksi, tab_evaluasi, tab_riwayat = st.tabs(
 )
 
 # ------------------------------------------
-# TAB 1: PENGUJIAN UPLOAD WAV
+# TAB 1: PENGUJIAN UPLOAD WAV / REKAM MIKROFON
 # ------------------------------------------
 with tab_uji:
-    st.subheader("Unggah File Audio WAV untuk Klasifikasi")
-    uploaded_file = st.file_uploader(
-        "Pilih atau seret file WAV (perintah YES/NO atau non-perintah seperti batuk/tepuk tangan)",
-        type=["wav"],
+    st.subheader("Input Audio WAV untuk Klasifikasi")
+
+    input_options = ["Unggah File WAV"]
+    if hasattr(st, "audio_input"):
+        input_options.append("Rekam Langsung via Mikrofon")
+
+    input_mode = st.radio(
+        "Pilih Cara Memasukkan Suara:",
+        input_options,
+        horizontal=True,
     )
 
-    if uploaded_file is not None:
+    audio_source = None
+    source_name = "audio.wav"
+
+    if input_mode == "Unggah File WAV":
+        audio_source = st.file_uploader(
+            "Pilih atau seret file WAV (perintah YES/NO atau non-perintah seperti batuk/tepuk tangan)",
+            type=["wav"],
+        )
+        if audio_source is not None:
+            source_name = audio_source.name
+    else:
+        audio_source = st.audio_input(
+            "Klik ikon mikrofon, ucapkan YES / NO atau suara lain (batuk / tepuk tangan), lalu klik Stop"
+        )
+        if audio_source is not None:
+            source_name = f"mic_{datetime.now().strftime('%H%M%S')}.wav"
+
+    if audio_source is not None:
         try:
-            audio_bytes = uploaded_file.getvalue()
+            audio_bytes = audio_source.getvalue()
             file_hash = hashlib.md5(audio_bytes).hexdigest()
 
             st.audio(audio_bytes, format="audio/wav")
@@ -899,7 +992,7 @@ with tab_uji:
 
             st.markdown("#### Kalibrasi Suara Mikrofon (Opsional)")
             st.caption(
-                "Jika hasil klasifikasi rekaman mikrofon Anda perlu disesuaikan, simpan audio ini ke kelas sebenarnya lalu model otomatis dilatih ulang:"
+                "Simpan audio ini ke kelas sebenarnya jika ingin melatih ulang model dengan variasi suara Anda:"
             )
             cal1, cal2, cal3 = st.columns(3)
             for col_btn, target_cls in [
@@ -911,7 +1004,7 @@ with tab_uji:
                     if st.button(f"➕ Simpan ke {target_cls} & Latih Ulang"):
                         save_dir = os.path.join(CUSTOM_DIR, target_cls)
                         os.makedirs(save_dir, exist_ok=True)
-                        safe_name = f"{int(time.time())}_{os.path.basename(uploaded_file.name)}"
+                        safe_name = f"{int(time.time())}_{os.path.basename(source_name)}"
                         save_path = os.path.join(save_dir, safe_name)
                         with open(save_path, "wb") as f:
                             f.write(audio_bytes)
@@ -926,13 +1019,13 @@ with tab_uji:
 
             run_signature = (
                 f"{file_hash}_{len(selected_idx)}_{svm_kernel}_"
-                f"{confidence_threshold}_{use_speech_gate}"
+                f"{confidence_threshold}_{use_speech_gate}_{use_esc50_neg}"
             )
             if run_signature not in st.session_state.logged_hashes:
                 st.session_state.history.append(
                     {
                         "Waktu": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "Nama File": uploaded_file.name,
+                        "Nama File": source_name,
                         "Kategori": kategori_embedded,
                         "Prediksi": final_class,
                         "Keyakinan (%)": round(top_prob * 100, 2),
@@ -1091,5 +1184,5 @@ with tab_riwayat:
                 st.rerun()
     else:
         st.info(
-            "Belum ada histori pengujian. Silakan unggah file WAV di tab Uji Audio."
+            "Belum ada histori pengujian. Silakan unggah file WAV atau rekam langsung di tab Uji Audio."
         )
