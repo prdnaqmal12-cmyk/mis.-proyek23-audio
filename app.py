@@ -2,8 +2,10 @@ import os
 import io
 import time
 import hashlib
+import tarfile
 import tempfile
 import warnings
+import urllib.request
 from datetime import datetime
 
 import numpy as np
@@ -41,6 +43,11 @@ N_MFCC = 20
 TARGET_LENGTH = int(SAMPLE_RATE * DURATION)
 CLASSES = ["NO", "NON_COMMAND", "YES"]
 NEGATIVE_DIR = os.path.join("data", "negative")
+
+SPEECH_COMMANDS_URL = (
+    "https://storage.googleapis.com/download.tensorflow.org/data/"
+    "speech_commands_test_set_v0.02.tar.gz"
+)
 
 
 def build_feature_names(n_mfcc=N_MFCC):
@@ -198,7 +205,6 @@ def analyze_acoustic_gate(segment):
     else:
         mean_flatness = float(np.mean(flatness))
 
-    # Estimasi periodisitas vokal (pitch 80-350 Hz -> lag 45..200 pada 16 kHz)
     top_indices = np.argsort(frame_rms)[-15:]
     lag_min = int(SAMPLE_RATE / 350)
     lag_max = int(SAMPLE_RATE / 80)
@@ -251,42 +257,68 @@ def analyze_acoustic_gate(segment):
 
 
 @st.cache_data(show_spinner=False)
-def load_speech_commands(limit=500):
-    import tensorflow_datasets as tfds
-
-    dataset, info = tfds.load(
-        "speech_commands",
-        split="train",
-        with_info=True,
-        as_supervised=True,
-    )
-
-    label_names = info.features["label"].names
+def load_speech_commands(limit=350):
+    """
+    Mengunduh dan mengekstrak langsung arsip resmi Google Speech Commands v0.02
+    secara streaming (ringan untuk Streamlit Cloud, tanpa TensorFlow).
+    """
     samples = {"yes": [], "no": [], "negative": []}
     counts = {"yes": 0, "no": 0, "negative": 0}
+    neg_per_word = {}
 
-    for audio, label in tfds.as_numpy(dataset):
-        label_name = label_names[int(label)].lower()
+    req = urllib.request.Request(
+        SPEECH_COMMANDS_URL,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        with tarfile.open(fileobj=resp, mode="r|gz") as tf:
+            for member in tf:
+                if not member.isfile() or not member.name.lower().endswith(".wav"):
+                    continue
 
-        if label_name == "yes":
-            target = "yes"
-        elif label_name == "no":
-            target = "no"
-        else:
-            target = "negative"
+                parts = [
+                    p
+                    for p in member.name.replace("\\", "/").split("/")
+                    if p and p != "."
+                ]
+                if len(parts) < 2:
+                    continue
 
-        if counts[target] >= limit:
-            continue
+                label_name = parts[-2].lower()
 
-        try:
-            features = extract_features(audio, SAMPLE_RATE)
-            samples[target].append(features)
-            counts[target] += 1
-        except Exception:
-            continue
+                if label_name == "yes":
+                    target = "yes"
+                elif label_name == "no":
+                    target = "no"
+                else:
+                    target = "negative"
+                    if neg_per_word.get(label_name, 0) >= 20:
+                        continue
 
-        if all(v >= limit for v in counts.values()):
-            break
+                if counts[target] >= limit:
+                    if all(v >= limit for v in counts.values()):
+                        break
+                    continue
+
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    continue
+
+                try:
+                    wav_bytes = extracted.read()
+                    audio, sr = load_audio_bytes(wav_bytes)
+                    features = extract_features(audio, sr)
+                    samples[target].append(features)
+                    counts[target] += 1
+                    if target == "negative":
+                        neg_per_word[label_name] = (
+                            neg_per_word.get(label_name, 0) + 1
+                        )
+                except Exception:
+                    continue
+
+                if all(v >= limit for v in counts.values()):
+                    break
 
     return samples
 
@@ -318,12 +350,6 @@ def load_custom_negative(folder):
 
 
 def compute_feature_rankings(X_train, y_train):
-    """
-    Menghitung peringkat fitur berdasarkan:
-    1. Korelasi absolut maksimum terhadap label kelas (YES, NO, NON_COMMAND)
-    2. Random Forest Feature Importance
-    3. Skor gabungan ternormalisasi
-    """
     correlations = np.zeros(X_train.shape[1], dtype=np.float64)
 
     for cls in CLASSES:
@@ -361,13 +387,14 @@ def run_feature_sweep(
     importance,
     combined_score,
 ):
-    """Mencari kurva Fitur Minimum vs Akurasi untuk Korelasi, Importance, dan Gabungan."""
     scaler_all = StandardScaler()
     X_tr_all = scaler_all.fit_transform(X_train)
     X_te_all = scaler_all.transform(X_test)
 
     n_total = X_train.shape[1]
-    k_candidates = [k for k in [3, 5, 8, 10, 13, 16, 20, 25, 30, 40, 60, 80] if k <= n_total]
+    k_candidates = [
+        k for k in [3, 5, 8, 10, 13, 16, 20, 25, 30, 40, 60, 80] if k <= n_total
+    ]
     if n_total not in k_candidates:
         k_candidates.append(n_total)
 
@@ -415,7 +442,7 @@ def run_feature_sweep(
 
 
 @st.cache_resource(show_spinner="Memuat Speech Commands & melatih model SVM...")
-def train_pipeline(limit_per_class=500, use_custom=True, custom_count_sig=0):
+def train_pipeline(limit_per_class=350, use_custom=True, custom_count_sig=0):
     data = load_speech_commands(limit=limit_per_class)
 
     X = []
@@ -455,7 +482,9 @@ def train_pipeline(limit_per_class=500, use_custom=True, custom_count_sig=0):
         X, y, test_size=0.2, random_state=42, stratify=y
     )
 
-    correlations, importance, combined_score = compute_feature_rankings(X_train, y_train)
+    correlations, importance, combined_score = compute_feature_rankings(
+        X_train, y_train
+    )
 
     sweep_df, k_min_optimal, rankings = run_feature_sweep(
         X_train, X_test, y_train, y_test, correlations, importance, combined_score
@@ -505,7 +534,6 @@ def build_active_model(pipeline_data, method_choice, k_selected, svm_kernel):
     model.fit(X_tr_scaled, y_tr)
     preds = model.predict(X_te_scaled)
 
-    # Model pembanding (semua 80 fitur, kernel RBF vs Linear)
     scaler_full = StandardScaler()
     X_tr_full = scaler_full.fit_transform(pipeline_data["X_train"])
     X_te_full = scaler_full.transform(pipeline_data["X_test"])
@@ -557,20 +585,25 @@ def build_active_model(pipeline_data, method_choice, k_selected, svm_kernel):
 st.sidebar.header("⚙️ Pengaturan Eksperimen")
 
 custom_files_now = (
-    sum(1 for _, _, fs in os.walk(NEGATIVE_DIR) for f in fs if f.lower().endswith(".wav"))
+    sum(
+        1
+        for _, _, fs in os.walk(NEGATIVE_DIR)
+        for f in fs
+        if f.lower().endswith(".wav")
+    )
     if os.path.exists(NEGATIVE_DIR)
     else 0
 )
 
 try:
     pipeline_data = train_pipeline(
-        limit_per_class=500, use_custom=True, custom_count_sig=custom_files_now
+        limit_per_class=350, use_custom=True, custom_count_sig=custom_files_now
     )
 except Exception as e:
     st.error(f"Gagal memuat dataset atau melatih model: {e}")
     st.warning(
-        "Pastikan paket `tensorflow`, `tensorflow-datasets`, `scipy`, `librosa`, "
-        "`scikit-learn`, dan koneksi unduh Speech Commands tersedia."
+        "Pastikan akses internet server aktif untuk mengunduh dataset resmi "
+        "Speech Commands v0.02 dan file requirements.txt sudah terpasang."
     )
     st.stop()
 
@@ -598,13 +631,16 @@ else:
 
 svm_kernel = st.sidebar.selectbox("Kernel SVM Aktif", ["rbf", "linear"], index=0)
 
-confidence_threshold = st.sidebar.slider(
-    "Ambang Keyakinan Perintah Embedded (%)",
-    min_value=45,
-    max_value=90,
-    value=60,
-    step=5,
-) / 100.0
+confidence_threshold = (
+    st.sidebar.slider(
+        "Ambang Keyakinan Perintah Embedded (%)",
+        min_value=45,
+        max_value=90,
+        value=60,
+        step=5,
+    )
+    / 100.0
+)
 
 use_speech_gate = st.sidebar.checkbox(
     "Aktifkan Filter Non-Ucapan (Batuk / Tepuk Tangan)",
@@ -624,12 +660,18 @@ st.subheader("📊 Ringkasan Model & Efisiensi Fitur Embedded")
 
 m1, m2, m3, m4, m5 = st.columns(5)
 m1.metric("Akurasi Uji", f"{active_model['accuracy'] * 100:.2f}%")
-m2.metric("Fitur Minimum Aktif", f"{len(active_model['selected'])} / {len(FEATURE_NAMES)}")
+m2.metric(
+    "Fitur Minimum Aktif",
+    f"{len(active_model['selected'])} / {len(FEATURE_NAMES)}",
+)
 m3.metric(
     "Reduksi Dimensi",
     f"{(1 - len(active_model['selected']) / len(FEATURE_NAMES)) * 100:.1f}%",
 )
-m4.metric("Data YES / NO", f"{pipeline_data['dataset_counts']['YES']} / {pipeline_data['dataset_counts']['NO']}")
+m4.metric(
+    "Data YES / NO",
+    f"{pipeline_data['dataset_counts']['YES']} / {pipeline_data['dataset_counts']['NO']}",
+)
 m5.metric(
     "Data NON_COMMAND",
     f"{pipeline_data['dataset_counts']['NON_COMMAND']} (Custom: {pipeline_data['dataset_counts']['CUSTOM_NEGATIVE']})",
@@ -670,12 +712,14 @@ with tab_uji:
 
             t_start = time.perf_counter()
             segment = preprocess_audio(raw_audio, SAMPLE_RATE)
-            features_all, mfcc_matrix = extract_features_from_segment(segment)
+            features_all, _ = extract_features_from_segment(segment)
             gate = analyze_acoustic_gate(segment)
 
             selected_idx = active_model["selected"]
             features_sel = features_all[selected_idx]
-            features_scaled = active_model["scaler"].transform(features_sel.reshape(1, -1))
+            features_scaled = active_model["scaler"].transform(
+                features_sel.reshape(1, -1)
+            )
 
             probabilities = active_model["model"].predict_proba(features_scaled)[0]
             infer_time_ms = (time.perf_counter() - t_start) * 1000.0
@@ -687,7 +731,6 @@ with tab_uji:
             second_prob = float(probabilities[sorted_idx[1]])
             prob_margin = top_prob - second_prob
 
-            # Keputusan EMBEDDED vs NON-EMBEDDED
             if use_speech_gate and not gate["is_speech_like"]:
                 kategori_embedded = "NON-EMBEDDED"
                 final_class = "NON_COMMAND"
@@ -718,13 +761,9 @@ with tab_uji:
             st.subheader("Hasil Klasifikasi Perintah Embedded")
 
             if kategori_embedded == "EMBEDDED":
-                st.success(
-                    f"✅ **STATUS: PERINTAH EMBEDDED — `{final_class}`**"
-                )
+                st.success(f"✅ **STATUS: PERINTAH EMBEDDED — `{final_class}`**")
             else:
-                st.warning(
-                    f"⛔ **STATUS: NON-EMBEDDED — `{final_class}`**"
-                )
+                st.warning(f"⛔ **STATUS: NON-EMBEDDED — `{final_class}`**")
 
             st.write(f"**Keterangan:** {alasan}")
 
@@ -743,8 +782,9 @@ with tab_uji:
                 f"Spectral Flatness = {gate['mean_flatness']:.4f}"
             )
 
-            # Visualisasi Waveform, Spektrum FFT, dan Spektrogram
-            st.subheader("Visualisasi Sinyal Audio (Waveform, Spektrum & Spektrogram)")
+            st.subheader(
+                "Visualisasi Sinyal Audio (Waveform, Spektrum & Spektrogram)"
+            )
             v1, v2, v3 = st.columns(3)
 
             with v1:
@@ -790,7 +830,6 @@ with tab_uji:
                 st.pyplot(fig_s)
                 plt.close(fig_s)
 
-            # Detail Probabilitas & Nilai Fitur Terpilih
             col_p, col_feat = st.columns(2)
 
             with col_p:
@@ -805,7 +844,9 @@ with tab_uji:
                 st.dataframe(prob_df, use_container_width=True, hide_index=True)
 
             with col_feat:
-                st.subheader(f"Nilai {len(selected_idx)} Fitur Minimum Terpilih")
+                st.subheader(
+                    f"Nilai {len(selected_idx)} Fitur Minimum Terpilih"
+                )
                 feat_df = pd.DataFrame(
                     {
                         "Indeks": selected_idx,
@@ -814,27 +855,34 @@ with tab_uji:
                         "Nilai Ternormalisasi": np.round(features_scaled[0], 4),
                     }
                 )
-                st.dataframe(feat_df, use_container_width=True, hide_index=True, height=320)
+                st.dataframe(
+                    feat_df, use_container_width=True, hide_index=True, height=320
+                )
 
-            # Opsional: simpan suara non-embedded ke data/negative
             if kategori_embedded == "NON-EMBEDDED":
-                if st.button("💾 Simpan Audio Ini sebagai Sampel Negatif (data/negative) & Latih Ulang"):
+                if st.button(
+                    "💾 Simpan Audio Ini sebagai Sampel Negatif (data/negative) & Latih Ulang"
+                ):
                     os.makedirs(NEGATIVE_DIR, exist_ok=True)
                     safe_name = f"{int(time.time())}_{os.path.basename(uploaded_file.name)}"
                     save_path = os.path.join(NEGATIVE_DIR, safe_name)
                     with open(save_path, "wb") as f:
                         f.write(audio_bytes)
-                    st.success(f"Tersimpan ke {save_path}. Model sedang diperbarui...")
+                    st.success(
+                        f"Tersimpan ke {save_path}. Model sedang diperbarui..."
+                    )
                     st.cache_resource.clear()
                     st.rerun()
 
-            # Simpan ke histori tanpa duplikasi saat rerun
             if "history" not in st.session_state:
                 st.session_state.history = []
             if "logged_hashes" not in st.session_state:
                 st.session_state.logged_hashes = set()
 
-            run_signature = f"{file_hash}_{len(selected_idx)}_{svm_kernel}_{confidence_threshold}_{use_speech_gate}"
+            run_signature = (
+                f"{file_hash}_{len(selected_idx)}_{svm_kernel}_"
+                f"{confidence_threshold}_{use_speech_gate}"
+            )
             if run_signature not in st.session_state.logged_hashes:
                 st.session_state.history.append(
                     {
@@ -862,7 +910,9 @@ with tab_seleksi:
 
     fig_sw, ax_sw = plt.subplots(figsize=(10, 4))
     for col in ["Korelasi", "RF Importance", "Gabungan"]:
-        ax_sw.plot(sweep_df["Jumlah Fitur"], sweep_df[col], marker="o", label=col)
+        ax_sw.plot(
+            sweep_df["Jumlah Fitur"], sweep_df[col], marker="o", label=col
+        )
     ax_sw.axvline(
         pipeline_data["k_min_optimal"],
         color="red",
@@ -917,7 +967,9 @@ with tab_evaluasi:
         ax_cm.set_yticklabels(CLASSES)
         ax_cm.set_xlabel("Prediksi")
         ax_cm.set_ylabel("Aktual")
-        ax_cm.set_title(f"Confusion Matrix ({len(active_model['selected'])} Fitur, SVM {svm_kernel.upper()})")
+        ax_cm.set_title(
+            f"Confusion Matrix ({len(active_model['selected'])} Fitur, SVM {svm_kernel.upper()})"
+        )
 
         for i in range(len(CLASSES)):
             for j in range(len(CLASSES)):
@@ -929,7 +981,11 @@ with tab_evaluasi:
 
     with c_rep:
         st.subheader("Perbandingan Model & Parameter (Wajib Eksperimen)")
-        st.dataframe(active_model["comparison_df"], use_container_width=True, hide_index=True)
+        st.dataframe(
+            active_model["comparison_df"],
+            use_container_width=True,
+            hide_index=True,
+        )
 
         st.subheader("Metrik Evaluasi per Kelas")
         rep_rows = []
@@ -944,7 +1000,9 @@ with tab_evaluasi:
                     "Support": int(r["support"]),
                 }
             )
-        st.dataframe(pd.DataFrame(rep_rows), use_container_width=True, hide_index=True)
+        st.dataframe(
+            pd.DataFrame(rep_rows), use_container_width=True, hide_index=True
+        )
 
 # ------------------------------------------
 # TAB 4: HISTORI PENGUJIAN & EKSPOR LAPORAN
@@ -987,4 +1045,6 @@ with tab_riwayat:
                 st.session_state.logged_hashes = set()
                 st.rerun()
     else:
-        st.info("Belum ada histori pengujian. Silakan unggah file WAV di tab Uji Audio.")
+        st.info(
+            "Belum ada histori pengujian. Silakan unggah file WAV di tab Uji Audio."
+        )
